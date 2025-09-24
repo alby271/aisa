@@ -1,0 +1,224 @@
+import os
+import numpy as np
+import nibabel as nib
+import cv2
+import matplotlib.pyplot as plt
+from tqdm import tqdm
+from sklearn.model_selection import train_test_split
+import tensorflow as tf
+from tensorflow.keras import layers, models
+
+# ===============================
+# STEP 1: Setup paths
+# ===============================
+base_folder = r"Z:\aisaproject"
+volume_folders = [os.path.join(base_folder, f) for f in os.listdir(base_folder) if f.startswith("volume_pt")]
+segmentation_folder = os.path.join(base_folder, "segmentations")
+
+# Collect all volume and segmentation files
+volume_files = []
+for folder in volume_folders:
+    for file in os.listdir(folder):
+        if file.endswith(".nii") or file.endswith(".nii.gz"):
+            volume_files.append(os.path.join(folder, file))
+
+segmentation_files = [os.path.join(segmentation_folder, f)
+                      for f in os.listdir(segmentation_folder)
+                      if f.endswith(".nii") or f.endswith(".nii.gz")]
+
+volume_files.sort()
+segmentation_files.sort()
+
+print(f"Found {len(volume_files)} volumes")
+print(f"Found {len(segmentation_files)} segmentations")
+
+# ===============================
+# STEP 2: Visualization
+# ===============================
+# Show first 3 slices of the first volume
+vol_path = volume_files[0]
+seg_path = segmentation_files[0]
+
+print("\nChecking alignment:")
+print("Volume:", vol_path)
+print("Segmentation:", seg_path)
+
+ct_scan = nib.load(vol_path).get_fdata()
+seg_mask = nib.load(seg_path).get_fdata()
+
+# Choose slices: middle, +10, -10
+slices_to_show = [
+    ct_scan.shape[2] // 2,        # middle
+    ct_scan.shape[2] // 2 - 10,   # before middle
+    ct_scan.shape[2] // 2 + 10    # after middle
+]
+
+for slice_index in slices_to_show:
+    ct_slice = ct_scan[:, :, slice_index]
+    seg_slice = seg_mask[:, :, slice_index]
+    seg_slice = (seg_slice > 0).astype(np.uint8)  # binarize
+
+    fig, axs = plt.subplots(1, 2, figsize=(10, 5))
+    axs[0].imshow(ct_slice, cmap="gray")
+    axs[0].set_title(f"CT Slice {slice_index}")
+
+    axs[1].imshow(ct_slice, cmap="gray")
+    axs[1].imshow(seg_slice, cmap="Reds", alpha=0.5)
+    axs[1].set_title(f"CT + Tumor {slice_index}")
+    plt.show()
+
+print("\nChecking CT vs Segmentation alignment for all volumes...")
+for idx, (vol_path, seg_path) in enumerate(zip(volume_files, segmentation_files)):
+    ct_scan = nib.load(vol_path).get_fdata()
+    seg_mask = nib.load(seg_path).get_fdata()
+
+    print(f"Volume {idx}: CT slices = {ct_scan.shape[2]}, Seg slices = {seg_mask.shape[2]}")
+    if ct_scan.shape[2] != seg_mask.shape[2]:
+        print(f"⚠️ Mismatch in Volume {idx}! Only {min(ct_scan.shape[2], seg_mask.shape[2])} slices will be used.")
+
+# ===============================
+# STEP 3: Preprocess & Save Slices
+# ===============================
+output_ct_dir = "preprocessed/ct_slices"
+output_mask_dir = "preprocessed/mask_slices"
+os.makedirs(output_ct_dir, exist_ok=True)
+os.makedirs(output_mask_dir, exist_ok=True)
+
+def normalize(img):
+    img = (img - np.min(img)) / (np.max(img) - np.min(img) + 1e-8)
+    return img
+
+print("\nProcessing all volumes into slices...")
+for idx, (vol_path, seg_path) in enumerate(zip(volume_files, segmentation_files)):
+    ct_scan = nib.load(vol_path).get_fdata()
+    seg_mask = nib.load(seg_path).get_fdata()
+
+    # Ensure both have same slice count
+    num_slices = min(ct_scan.shape[2], seg_mask.shape[2])
+
+    for i in tqdm(range(num_slices), desc=f"Volume {idx}"):
+        ct_slice = ct_scan[:, :, i]
+        mask_slice = seg_mask[:, :, i]
+
+        # --- Normalize & resize CT slice ---
+        ct_slice = normalize(ct_slice)
+        ct_resized = cv2.resize(ct_slice, (256, 256))
+
+        # --- Binarize mask: any nonzero pixel = 1 ---
+        mask_slice = (mask_slice > 0).astype(np.uint8)
+        mask_resized = cv2.resize(mask_slice, (256, 256), interpolation=cv2.INTER_NEAREST)
+
+        # --- Save as numpy arrays ---
+        np.save(os.path.join(output_ct_dir, f"vol{idx}_slice{i}.npy"), ct_resized)
+        np.save(os.path.join(output_mask_dir, f"vol{idx}_slice{i}.npy"), mask_resized)
+
+print("\n✅ Preprocessing complete! Slices saved in 'preprocessed/'")
+
+# ===============================
+# STEP 4: Load Preprocessed Data
+# ===============================
+ct_files = sorted([os.path.join(output_ct_dir, f) for f in os.listdir(output_ct_dir) if f.endswith(".npy")])
+mask_files = sorted([os.path.join(output_mask_dir, f) for f in os.listdir(output_mask_dir) if f.endswith(".npy")])
+
+print(f"\nFound {len(ct_files)} CT slices")
+print(f"Found {len(mask_files)} Mask slices")
+
+X = []
+Y = []
+for ct_file, mask_file in zip(ct_files, mask_files):
+    ct_slice = np.load(ct_file)
+    mask_slice = np.load(mask_file)
+
+    # Expand dims for CNN input (256,256,1)
+    X.append(np.expand_dims(ct_slice, axis=-1))
+    Y.append(np.expand_dims(mask_slice, axis=-1))
+
+X = np.array(X, dtype=np.float32)
+Y = np.array(Y, dtype=np.float32)
+
+print("X shape:", X.shape)
+print("Y shape:", Y.shape)
+
+# Split dataset into train/test
+X_train, X_test, Y_train, Y_test = train_test_split(X, Y, test_size=0.2, random_state=42)
+
+print("Training set:", X_train.shape, Y_train.shape)
+print("Testing set:", X_test.shape, Y_test.shape)
+
+# ===============================
+# STEP 5: Build UNet
+# ===============================
+def unet_model(input_size=(256, 256, 1)):
+    inputs = layers.Input(input_size)
+
+    # Encoder
+    c1 = layers.Conv2D(16, (3,3), activation="relu", padding="same")(inputs)
+    c1 = layers.Conv2D(16, (3,3), activation="relu", padding="same")(c1)
+    p1 = layers.MaxPooling2D((2,2))(c1)
+
+    c2 = layers.Conv2D(32, (3,3), activation="relu", padding="same")(p1)
+    c2 = layers.Conv2D(32, (3,3), activation="relu", padding="same")(c2)
+    p2 = layers.MaxPooling2D((2,2))(c2)
+
+    c3 = layers.Conv2D(64, (3,3), activation="relu", padding="same")(p2)
+    c3 = layers.Conv2D(64, (3,3), activation="relu", padding="same")(c3)
+    p3 = layers.MaxPooling2D((2,2))(c3)
+
+    c4 = layers.Conv2D(128, (3,3), activation="relu", padding="same")(p3)
+    c4 = layers.Conv2D(128, (3,3), activation="relu", padding="same")(c4)
+
+    # Decoder
+    u5 = layers.UpSampling2D((2,2))(c4)
+    u5 = layers.concatenate([u5, c3])
+    c5 = layers.Conv2D(64, (3,3), activation="relu", padding="same")(u5)
+    c5 = layers.Conv2D(64, (3,3), activation="relu", padding="same")(c5)
+
+    u6 = layers.UpSampling2D((2,2))(c5)
+    u6 = layers.concatenate([u6, c2])
+    c6 = layers.Conv2D(32, (3,3), activation="relu", padding="same")(u6)
+    c6 = layers.Conv2D(32, (3,3), activation="relu", padding="same")(c6)
+
+    u7 = layers.UpSampling2D((2,2))(c6)
+    u7 = layers.concatenate([u7, c1])
+    c7 = layers.Conv2D(16, (3,3), activation="relu", padding="same")(u7)
+    c7 = layers.Conv2D(16, (3,3), activation="relu", padding="same")(c7)
+
+    outputs = layers.Conv2D(1, (1,1), activation="sigmoid")(c7)
+
+    model = models.Model(inputs=[inputs], outputs=[outputs])
+    return model
+
+model = unet_model()
+model.compile(optimizer="adam", loss="binary_crossentropy", metrics=["accuracy"])
+model.summary()
+
+# ===============================
+# STEP 6: Train Model
+# ===============================
+history = model.fit(
+    X_train, Y_train,
+    validation_data=(X_test, Y_test),
+    epochs=10,
+    batch_size=8
+)
+
+# ===============================
+# STEP 7: Evaluate & Visualize
+# ===============================
+preds = model.predict(X_test[:3])
+
+for i in range(3):
+    plt.figure(figsize=(10,3))
+    plt.subplot(1,3,1)
+    plt.imshow(X_test[i].squeeze(), cmap="gray")
+    plt.title("CT Slice")
+
+    plt.subplot(1,3,2)
+    plt.imshow(Y_test[i].squeeze(), cmap="gray")
+    plt.title("Ground Truth")
+
+    plt.subplot(1,3,3)
+    plt.imshow(preds[i].squeeze() > 0.5, cmap="gray")
+    plt.title("Predicted")
+
+    plt.show()
